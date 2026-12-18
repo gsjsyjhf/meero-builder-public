@@ -1,0 +1,79 @@
+name: Meero source build
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: gsjsyjhf/Cherrygram
+          ref: main_Reproducible_Builds
+          fetch-depth: 1
+          submodules: recursive
+          path: src
+      - name: Enter the source tree
+        run: |
+          shopt -s dotglob
+          mv src/* .
+          rmdir src
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: SDK + NDK
+        run: |
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          CT=$(ls -d $ANDROID_HOME/cmdline-tools/* 2>/dev/null | head -1)
+          export PATH="$CT/bin:$ANDROID_HOME/platform-tools:$PATH"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> $GITHUB_ENV
+          echo "$CT/bin" >> $GITHUB_PATH
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          ls $ANDROID_HOME
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1" 2>&1 | tail -5
+          ls $ANDROID_HOME/ndk
+      - name: Check the Meero patches are in place
+        run: |
+          grep -q "19797609" TMessagesProj/src/main/java/uz/unnarsx/cherrygram/Extra.kt
+          grep -q "return true" TMessagesProj/src/main/java/uz/unnarsx/cherrygram/premium/PremiumLicense.kt
+          grep -q "Meerogram" TMessagesProj/src/main/res-cherrygram/values/cg_strings.xml
+          echo "patches OK"
+      - name: Build
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx6g -Dorg.gradle.daemon=false"
+        run: |
+          set -o pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon --console=plain :TMessagesProj_AppStandalone:assembleAfatStandalone --stacktrace 2>&1 | tee build.log
+      - name: Build diagnostics
+        if: always()
+        run: |
+          echo "=== FAILED TASKS ==="
+          grep -nE "^> Task .*FAILED|FAILURE:|What went wrong" -A 12 build.log | head -60 || true
+          echo "=== JAVA ERRORS ==="
+          grep -nE "error: |warning: \[" build.log | head -40 || true
+          echo "=== TAIL ==="
+          tail -40 build.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: build.log
+      - name: Collect
+        run: |
+          mkdir -p out
+          find TMessagesProj_AppStandalone/build/outputs/apk -name "*.apk" -exec cp {} out/ \;
+          ls -lh out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: meero-apk
+          path: out/*
+      - name: Publish
+        run: |
+          f=$(ls out/*.apk | head -1)
+          SRV=$(curl -s https://api.gofile.io/servers | python3 -c "import json,sys;print(json.load(sys.stdin)['data']['servers'][0]['name'])")
+          R=$(curl -s -F "file=@$f" "https://$SRV.gofile.io/contents/uploadfile")
+          echo "$R" | python3 -c "import json,sys;d=json.load(sys.stdin);print('GOFILE_LINK='+d['data']['downloadPage'])"
